@@ -8,6 +8,7 @@ import (
 	"flag"
 	"runtime"
 	"sync"
+	"time"
 )
 
 // stackBufPool holds buffers for [InSynctestBubble]'s runtime.Stack calls,
@@ -35,6 +36,13 @@ func InSynctestBubble() bool {
 	// and InTest would permanently latch a false result there. Bubbles
 	// cannot exist during init, so returning false then is correct.
 	if flag.Lookup("test.v") == nil {
+		return false
+	}
+	// Within a bubble, time.Now omits the monotonic clock reading, so a
+	// time with one (which Round(0) strips) rules out a bubble. This
+	// avoids runtime.Stack, which formats the whole stack even into a
+	// small buffer and dominated zstdframe's per-call cost in tests.
+	if now := time.Now(); now != now.Round(0) {
 		return false
 	}
 	// The current goroutine's header looks like:

@@ -8,8 +8,10 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/go4org/hashtriemap"
 	"github.com/klauspost/compress/zstd"
 	"tailscale.com/util/must"
+	"tailscale.com/util/racebuild"
 	"tailscale.com/util/testenv"
 )
 
@@ -116,7 +118,43 @@ func LowMemory(low bool) Option { return lowMemory(low) }
 // fresh coder per call and let the GC reclaim it.
 func poolCoders() bool { return !testenv.InSynctestBubble() }
 
-var encoderPools sync.Map // map[encoderOptions]*sync.Pool -> *zstd.Encoder
+// coderPool is a pool of zstd coders. It is a [sync.Pool], except in
+// race-enabled builds, where sync.Pool drops a random quarter of Put items.
+// Coders take hundreds of KiB and (under -race) almost half a millisecond
+// to construct, so instead keep every returned coder on a free list.
+type coderPool[T any] struct {
+	pool sync.Pool
+
+	mu   sync.Mutex
+	free []T // only used if racebuild.On
+}
+
+func (p *coderPool[T]) get() (v T, ok bool) {
+	if !racebuild.On {
+		v, ok = p.pool.Get().(T)
+		return v, ok
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n := len(p.free); n > 0 {
+		v = p.free[n-1]
+		p.free = p.free[:n-1]
+		return v, true
+	}
+	return v, false
+}
+
+func (p *coderPool[T]) put(v T) {
+	if !racebuild.On {
+		p.pool.Put(v)
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.free = append(p.free, v)
+}
+
+var encoderPools hashtriemap.HashTrieMap[encoderOptions, *coderPool[*zstd.Encoder]]
 
 type encoderOptions struct {
 	level         zstd.EncoderLevel
@@ -144,11 +182,11 @@ func parseEncoderOptions(opts []Option) encoderOptions {
 }
 
 type encoder struct {
-	pool *sync.Pool
+	pool *coderPool[*zstd.Encoder]
 	*zstd.Encoder
 }
 
-var streamingEncoderPools sync.Map // map[encoderOptions]*sync.Pool -> *zstd.Encoder
+var streamingEncoderPools hashtriemap.HashTrieMap[encoderOptions, *coderPool[*zstd.Encoder]]
 
 // GetStreamingEncoder returns an encoder from the shared pool, configured
 // for streaming (stateful) use: it maintains compression context across
@@ -160,14 +198,14 @@ var streamingEncoderPools sync.Map // map[encoderOptions]*sync.Pool -> *zstd.Enc
 func GetStreamingEncoder(opts ...Option) (enc *zstd.Encoder, put func()) {
 	eopts := parseEncoderOptions(opts)
 
-	var pool *sync.Pool
+	var pool *coderPool[*zstd.Encoder]
 	if poolCoders() {
-		vpool, ok := streamingEncoderPools.Load(eopts)
+		var ok bool
+		pool, ok = streamingEncoderPools.Load(eopts)
 		if !ok {
-			vpool, _ = streamingEncoderPools.LoadOrStore(eopts, new(sync.Pool))
+			pool, _ = streamingEncoderPools.LoadOrStore(eopts, new(coderPool[*zstd.Encoder]))
 		}
-		pool = vpool.(*sync.Pool)
-		enc, _ = pool.Get().(*zstd.Encoder)
+		enc, _ = pool.get()
 	}
 	if enc == nil {
 		// Unlike the stateless encoders above, streaming encoders must not
@@ -187,7 +225,7 @@ func GetStreamingEncoder(opts ...Option) (enc *zstd.Encoder, put func()) {
 	}
 	return enc, func() {
 		if pool != nil {
-			pool.Put(enc)
+			pool.put(enc)
 		}
 	}
 }
@@ -195,15 +233,15 @@ func GetStreamingEncoder(opts ...Option) (enc *zstd.Encoder, put func()) {
 func getEncoder(opts ...Option) encoder {
 	eopts := parseEncoderOptions(opts)
 
-	var pool *sync.Pool
+	var pool *coderPool[*zstd.Encoder]
 	var enc *zstd.Encoder
 	if poolCoders() {
-		vpool, ok := encoderPools.Load(eopts)
+		var ok bool
+		pool, ok = encoderPools.Load(eopts)
 		if !ok {
-			vpool, _ = encoderPools.LoadOrStore(eopts, new(sync.Pool))
+			pool, _ = encoderPools.LoadOrStore(eopts, new(coderPool[*zstd.Encoder]))
 		}
-		pool = vpool.(*sync.Pool)
-		enc, _ = pool.Get().(*zstd.Encoder)
+		enc, _ = pool.get()
 	}
 	if enc == nil {
 		var noopts int
@@ -235,11 +273,11 @@ func getEncoder(opts ...Option) encoder {
 
 func putEncoder(e encoder) {
 	if e.pool != nil {
-		e.pool.Put(e.Encoder)
+		e.pool.put(e.Encoder)
 	}
 }
 
-var decoderPools sync.Map // map[decoderOptions]*sync.Pool -> *zstd.Decoder
+var decoderPools hashtriemap.HashTrieMap[decoderOptions, *coderPool[*zstd.Decoder]]
 
 type decoderOptions struct {
 	maxSizeLog2   uint8
@@ -249,7 +287,7 @@ type decoderOptions struct {
 }
 
 type decoder struct {
-	pool *sync.Pool
+	pool *coderPool[*zstd.Decoder]
 	*zstd.Decoder
 
 	maxSize uint64
@@ -275,15 +313,15 @@ func getDecoder(opts ...Option) decoder {
 		}
 	}
 
-	var pool *sync.Pool
+	var pool *coderPool[*zstd.Decoder]
 	var dec *zstd.Decoder
 	if poolCoders() {
-		vpool, ok := decoderPools.Load(dopts)
+		var ok bool
+		pool, ok = decoderPools.Load(dopts)
 		if !ok {
-			vpool, _ = decoderPools.LoadOrStore(dopts, new(sync.Pool))
+			pool, _ = decoderPools.LoadOrStore(dopts, new(coderPool[*zstd.Decoder]))
 		}
-		pool = vpool.(*sync.Pool)
-		dec, _ = pool.Get().(*zstd.Decoder)
+		dec, _ = pool.get()
 	}
 	if dec == nil {
 		var noopts int
@@ -307,7 +345,7 @@ func getDecoder(opts ...Option) decoder {
 
 func putDecoder(d decoder) {
 	if d.pool != nil {
-		d.pool.Put(d.Decoder)
+		d.pool.put(d.Decoder)
 	}
 }
 
